@@ -156,6 +156,21 @@
 
   <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 space-y-6">
 
+    <details id="sync-settings" class="rounded-2xl bg-surface border border-slate-800 p-4">
+      <summary class="cursor-pointer text-sm font-semibold text-teal-300">Cloud sync settings</summary>
+      <form id="sync-settings-form" class="mt-3 space-y-3">
+        <label for="sync-url" class="text-sm text-slate-300">Google Apps Script Web App URL</label>
+        <input id="sync-url" type="url" placeholder="https://script.google.com/macros/s/.../exec"
+          class="w-full rounded-xl border border-slate-700 bg-abyss px-3 py-2 text-sm" />
+        <div class="flex flex-wrap gap-2">
+          <button type="submit" class="rounded-xl bg-teal-600 px-4 py-2 text-sm">Save &amp; connect</button>
+          <button id="upload-local-btn" type="button" class="rounded-xl border border-slate-600 px-4 py-2 text-sm">Upload local copy</button>
+          <button id="use-cloud-btn" type="button" class="rounded-xl border border-slate-600 px-4 py-2 text-sm">Use cloud copy</button>
+        </div>
+        <p id="sync-detail" role="status" class="text-xs text-slate-400">Configure a Web App URL to enable sync.</p>
+      </form>
+    </details>
+
     <!-- Smart Duplicate Check Hero Search -->
     <section class="rounded-2xl bg-gradient-to-r from-[#0e1526] to-[#0b1b24] border border-teal-500/30 p-4 sm:p-5 shadow-xl shadow-black/40">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
@@ -493,25 +508,9 @@
     </div>
   </div>
 
-  <!-- Application Logic (Firebase Cloud Sync + Gemini API) -->
-  <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-    import {
-      getAuth,
-      signInAnonymously,
-      signInWithCustomToken,
-    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import {
-      getFirestore,
-      collection,
-      doc,
-      addDoc,
-      setDoc,
-      updateDoc,
-      deleteDoc,
-      onSnapshot,
-    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
-
+  <!-- Application Logic (Google Sheets sync + Gemini API) -->
+  <script>
+    const SYNC_URL = "PASTE_YOUR_WEB_APP_URL_HERE";
     // Constants
     const STANDARD_PLATFORMS = [
       "Not Set",
@@ -613,13 +612,14 @@
     ];
 
     // App State
-    let app, auth, db;
-    let currentUser = null;
     let movies = [];
-    let hasCheckedPreload = false;
     let pendingDeleteId = null;
-
-    const appId = typeof __app_id !== "undefined" ? __app_id : "cinelog-movie-tracker";
+    const STORAGE_KEY = "cinelog.movies.v2";
+    const URL_KEY = "cinelog.syncUrl.v2";
+    let syncUrl = "";
+    let syncMeta = { url: "", revision: "", dirty: false };
+    let generation = 0;
+    let syncQueue = Promise.resolve();
 
     // DOM Elements
     const syncDot = document.getElementById("sync-dot");
@@ -651,7 +651,7 @@
     function setSyncState(state, text) {
       syncText.textContent = text;
       syncDot.className = "w-2 h-2 rounded-full ";
-      if (state === "synced") syncDot.className += "bg-teal-400";
+      if (state === "synced") syncDot.className += "bg-emerald-500";
       else if (state === "error") syncDot.className += "bg-rose-500";
       else syncDot.className += "bg-amber-400 animate-pulse";
     }
@@ -664,88 +664,211 @@
         .replace(/"/g, "&quot;");
     }
 
-    // Firestore collection helper (Strict Rule 1 path)
-    function getMoviesCollection() {
-      return collection(db, "artifacts", appId, "users", currentUser.uid, "movies");
+    function validSyncUrl(value) {
+      try {
+        const url = new URL(value);
+        return url.protocol === "https:" && url.hostname === "script.google.com" &&
+          /^\/macros\/s\/[^/]+\/exec$/.test(url.pathname);
+      } catch { return false; }
     }
 
-    // Initialize Firebase & Auth (Strict Rule 3: Auth before queries)
-    async function initFirebase() {
+    function newId() {
+      return globalThis.crypto?.randomUUID?.() ||
+        "movie-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+    }
+
+    function normalizeMovie(item) {
+      return {
+        id: typeof item.id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(item.id) ? item.id : newId(),
+        title: String(item.title || "").trim(),
+        platform: String(item.platform || "Not Set"),
+        year: item.year ? Number(item.year) : null,
+        genre: String(item.genre || ""), language: String(item.language || ""),
+        director: String(item.director || ""), rating: String(item.rating || ""),
+        dateWatched: String(item.dateWatched || ""), summary: String(item.summary || ""),
+        rewatch: !!item.rewatch, createdAt: item.createdAt || null,
+      };
+    }
+
+    function saveLocal() {
       try {
-        if (typeof __firebase_config === "undefined") {
-          throw new Error("Missing Firebase config");
-        }
-        const firebaseConfig = JSON.parse(__firebase_config);
-        app = initializeApp(firebaseConfig);
-        auth = getAuth(app);
-        db = getFirestore(app);
-
-        if (typeof __initial_auth_token !== "undefined" && __initial_auth_token) {
-          await signInWithCustomToken(auth, __initial_auth_token);
-        } else {
-          await signInAnonymously(auth);
-        }
-
-        currentUser = auth.currentUser;
-        if (!currentUser) {
-          throw new Error("Authentication failed");
-        }
-
-        setSyncState("synced", "Cloud Synced");
-        subscribeToMovies();
-      } catch (err) {
-        console.error("Firebase init error:", err);
-        setSyncState("error", "Offline / Sync Error");
-        showToast("Could not connect to cloud sync. Using local preview.", "error");
-        // Fallback so UI still shows the 7 preloaded movies in-memory if preview lacks Firebase
-        movies = PRELOADED_MOVIES.map((m, i) => ({ id: `local-${i}`, ...m }));
-        populateFilterOptions();
-        renderMovies();
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({ movies, meta: syncMeta }));
+        return true;
+      } catch {
+        setSyncState("error", "Offline / Sync Error (Red)");
+        document.getElementById("sync-detail").textContent = "Local storage is unavailable. Export a JSON backup.";
+        return false;
       }
     }
 
-    function subscribeToMovies() {
-      if (!currentUser) return;
-      const colRef = getMoviesCollection();
-      onSnapshot(
-        colRef,
-        async (snapshot) => {
-          if (snapshot.empty && !hasCheckedPreload) {
-            hasCheckedPreload = true;
-            setSyncState("connecting", "Preloading 7 movies...");
-            await preloadInitialMovies();
-            return;
+    function showData() {
+      populateFilterOptions();
+      renderMovies();
+    }
+
+    function syncStatus(ok, detail) {
+      setSyncState(ok ? "synced" : "error", ok ? "Synced (Green)" : "Offline / Sync Error (Red)");
+      document.getElementById("sync-detail").textContent = detail;
+    }
+
+    function enqueueSync(task) {
+      syncQueue = syncQueue.then(task).catch(err => {
+        console.error("CineLog sync:", err);
+        syncStatus(false, String(err.message || err) + " Local changes are retained.");
+      });
+      return syncQueue;
+    }
+
+    async function requestSync(url, options = {}) {
+      if (!navigator.onLine) throw new Error("Browser is offline.");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+      try {
+        const response = await fetch(url, { ...options, signal: controller.signal, redirect: "follow" });
+        if (!response.ok) throw new Error("Web App returned HTTP " + response.status);
+        return await response.json();
+      } finally { clearTimeout(timer); }
+    }
+
+    async function getCloudState() {
+      if (!validSyncUrl(syncUrl)) throw new Error("Set a deployed Apps Script /exec URL in cloud sync settings.");
+      const url = new URL(syncUrl);
+      url.searchParams.set("action", "state");
+      const state = await requestSync(url.toString(), { cache: "no-store" });
+      if (!Array.isArray(state.movies) || typeof state.revision !== "string") {
+        throw new Error(state.error || "Invalid Web App response. Check deployment access and setup().");
+      }
+      return state;
+    }
+
+    async function pushMovies() {
+      if (!validSyncUrl(syncUrl) || syncMeta.url !== syncUrl || !syncMeta.revision) {
+        throw new Error("Connect to Sheets or resolve the local copy in cloud sync settings.");
+      }
+      const sentGeneration = generation;
+      const result = await requestSync(syncUrl, {
+        method: "POST", headers: { "Content-Type": "text/plain;charset=UTF-8" },
+        body: JSON.stringify({ movies, revision: syncMeta.revision }),
+      });
+      if (!result.ok) throw new Error(result.error || "Cloud save failed.");
+      syncMeta.revision = result.revision;
+      syncMeta.dirty = generation !== sentGeneration;
+      saveLocal();
+      syncStatus(true, syncMeta.dirty ? "More changes are queued." : "Your movie list is synced to Google Sheets.");
+    }
+
+    // Every mutation first persists locally, then queues a full-list update.
+    function persistMovies() {
+      generation++;
+      syncMeta.dirty = true;
+      saveLocal();
+      showData();
+      if (validSyncUrl(syncUrl)) enqueueSync(pushMovies);
+      else syncStatus(false, "Saved on this device. Configure a Web App URL to sync.");
+    }
+
+    async function loadMovies() {
+      let cached = null;
+      try { cached = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null"); } catch {}
+      if (cached && Array.isArray(cached.movies)) {
+        movies = cached.movies.filter(m => m && m.title).map(normalizeMovie);
+        syncMeta = { ...syncMeta, ...cached.meta };
+      } else {
+        movies = PRELOADED_MOVIES.map(normalizeMovie);
+      }
+      try { syncUrl = localStorage.getItem(URL_KEY) || SYNC_URL; } catch { syncUrl = SYNC_URL; }
+      if (!validSyncUrl(syncUrl)) syncUrl = "";
+      document.getElementById("sync-url").value = syncUrl;
+      showData();
+      if (!syncUrl) {
+        syncStatus(false, "Configure a Web App URL to sync. Local changes are saved on this device.");
+        return;
+      }
+      await enqueueSync(async () => {
+        const before = generation;
+        const cloud = await getCloudState();
+        if (generation !== before) throw new Error("Local data changed while connecting. Retry sync in settings.");
+        if (syncMeta.dirty) {
+          if (syncMeta.url !== syncUrl || syncMeta.revision !== cloud.revision) {
+            throw new Error("Local and cloud copies differ. Choose Upload local copy or Use cloud copy in settings.");
           }
-          hasCheckedPreload = true;
-          movies = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-          setSyncState("synced", "Cloud Synced");
-          populateFilterOptions();
-          renderMovies();
-        },
-        (error) => {
-          console.error("Snapshot error:", error);
-          setSyncState("error", "Sync Error");
-          showToast("Error syncing movies from cloud.", "error");
+          await pushMovies();
+          return;
         }
-      );
+        movies = cloud.movies.map(normalizeMovie);
+        syncMeta = { url: syncUrl, revision: cloud.revision, dirty: false };
+        saveLocal();
+        showData();
+        syncStatus(true, "Your movie list is synced to Google Sheets.");
+      });
     }
 
-    async function preloadInitialMovies() {
-      if (!currentUser) return;
-      const colRef = getMoviesCollection();
-      try {
-        for (const m of PRELOADED_MOVIES) {
-          await addDoc(colRef, {
-            ...m,
-            createdAt: Date.now(),
-          });
-        }
-        showToast("Preloaded your 7 movies! Click any amber badge to set its platform.", "success");
-      } catch (err) {
-        console.error("Preload failed:", err);
-        showToast("Failed to preload movies.", "error");
+    document.getElementById("sync-settings-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const next = document.getElementById("sync-url").value.trim();
+      if (!validSyncUrl(next)) {
+        syncStatus(false, "Enter the deployed script.google.com Web App /exec URL.");
+        return;
       }
-    }
+      enqueueSync(async () => {
+        if (next !== syncUrl) {
+          syncUrl = next;
+          localStorage.setItem(URL_KEY, next);
+          // Preserve the current copy until the user chooses which copy to keep.
+          syncMeta = { url: "", revision: "", dirty: movies.length > 0 };
+          saveLocal();
+        }
+        const cloud = await getCloudState();
+        if (syncMeta.dirty) {
+          if (syncMeta.url === syncUrl && syncMeta.revision === cloud.revision) await pushMovies();
+          else throw new Error("Choose Upload local copy or Use cloud copy to resolve the copies.");
+          return;
+        }
+        movies = cloud.movies.map(normalizeMovie);
+        syncMeta = { url: syncUrl, revision: cloud.revision, dirty: false };
+        saveLocal(); showData(); syncStatus(true, "Connected to Google Sheets.");
+      });
+    });
+
+    document.getElementById("upload-local-btn").addEventListener("click", () => {
+      if (!validSyncUrl(syncUrl)) { syncStatus(false, "Save and connect a Web App URL first."); return; }
+      if (!confirm("Overwrite the Google Sheets movie list with this device's local list?")) return;
+      enqueueSync(async () => {
+        const cloud = await getCloudState();
+        syncMeta = { url: syncUrl, revision: cloud.revision, dirty: true };
+        saveLocal();
+        await pushMovies();
+      });
+    });
+
+    document.getElementById("use-cloud-btn").addEventListener("click", () => {
+      if (!validSyncUrl(syncUrl)) { syncStatus(false, "Save and connect a Web App URL first."); return; }
+      if (!confirm("Replace this device's movie list with the Google Sheets copy?")) return;
+      enqueueSync(async () => {
+        const before = generation;
+        const cloud = await getCloudState();
+        if (generation !== before) throw new Error("Local data changed. Try again.");
+        movies = cloud.movies.map(normalizeMovie);
+        syncMeta = { url: syncUrl, revision: cloud.revision, dirty: false };
+        saveLocal(); showData(); syncStatus(true, "Loaded the Google Sheets copy.");
+      });
+    });
+
+    window.addEventListener("offline", () => syncStatus(false, "Offline. Changes are saved locally."));
+    window.addEventListener("online", () => {
+      if (syncUrl) enqueueSync(async () => {
+        const cloud = await getCloudState();
+        if (syncMeta.dirty) {
+          if (syncMeta.url !== syncUrl || syncMeta.revision !== cloud.revision)
+            throw new Error("Cloud data changed. Resolve the copies in settings.");
+          await pushMovies();
+        } else {
+          movies = cloud.movies.map(normalizeMovie);
+          syncMeta = { url: syncUrl, revision: cloud.revision, dirty: false };
+          saveLocal(); showData(); syncStatus(true, "Connected to Google Sheets.");
+        }
+      });
+    });
 
     // Gemini API Auto-Fill with exponential backoff
     async function fetchMovieMetadataWithAI(title) {
@@ -1103,21 +1226,11 @@
         createdAt: Date.now(),
       };
 
-      try {
-        if (currentUser && db) {
-          await addDoc(getMoviesCollection(), newMovie);
-        } else {
-          movies.unshift({ id: `local-${Date.now()}`, ...newMovie });
-          populateFilterOptions();
-          renderMovies();
-        }
-        e.target.reset();
-        inputPlatformCustom.classList.add("hidden");
-        showToast(`Added "${title}" to your watched list!`, "success");
-      } catch (err) {
-        console.error("Add failed:", err);
-        showToast("Failed to save movie.", "error");
-      }
+      movies.unshift(normalizeMovie(newMovie));
+      persistMovies();
+      e.target.reset();
+      inputPlatformCustom.classList.add("hidden");
+      showToast(`Added "${title}" to your watched list!`, "success");
     });
 
     // Delegated Events on Movie Cards
@@ -1126,20 +1239,11 @@
       if (target.dataset.action === "quick-platform") {
         const id = target.dataset.id;
         const newPlatform = target.value;
-        try {
-          if (currentUser && db) {
-            await updateDoc(doc(db, "artifacts", appId, "users", currentUser.uid, "movies", id), {
-              platform: newPlatform,
-            });
-          } else {
-            const m = movies.find((x) => x.id === id);
-            if (m) m.platform = newPlatform;
-            populateFilterOptions();
-            renderMovies();
-          }
+        const movie = movies.find(m => m.id === id);
+        if (movie) {
+          movie.platform = newPlatform;
+          persistMovies();
           showToast(`Platform updated to ${newPlatform}`, "success");
-        } catch (err) {
-          showToast("Failed to update platform.", "error");
         }
       }
     });
@@ -1154,18 +1258,8 @@
 
       if (action === "toggle-rewatch") {
         const nextVal = !movie.rewatch;
-        try {
-          if (currentUser && db) {
-            await updateDoc(doc(db, "artifacts", appId, "users", currentUser.uid, "movies", id), {
-              rewatch: nextVal,
-            });
-          } else {
-            movie.rewatch = nextVal;
-            renderMovies();
-          }
-        } catch (err) {
-          showToast("Failed to update rewatch status.", "error");
-        }
+        movie.rewatch = nextVal;
+        persistMovies();
       } else if (action === "edit") {
         openEditModal(movie);
       } else if (action === "delete") {
@@ -1261,19 +1355,12 @@
         rewatch: document.getElementById("edit-rewatch").checked,
       };
 
-      try {
-        if (currentUser && db) {
-          await updateDoc(doc(db, "artifacts", appId, "users", currentUser.uid, "movies", id), updated);
-        } else {
-          const idx = movies.findIndex((m) => m.id === id);
-          if (idx !== -1) movies[idx] = { ...movies[idx], ...updated };
-          populateFilterOptions();
-          renderMovies();
-        }
+      const idx = movies.findIndex(m => m.id === id);
+      if (idx !== -1) {
+        movies[idx] = { ...movies[idx], ...updated };
+        persistMovies();
         closeEditModal();
         showToast("Movie updated!", "success");
-      } catch (err) {
-        showToast("Failed to update movie.", "error");
       }
     });
 
@@ -1289,18 +1376,9 @@
       const id = pendingDeleteId;
       pendingDeleteId = null;
       deleteModal.classList.add("hidden");
-      try {
-        if (currentUser && db) {
-          await deleteDoc(doc(db, "artifacts", appId, "users", currentUser.uid, "movies", id));
-        } else {
-          movies = movies.filter((m) => m.id !== id);
-          populateFilterOptions();
-          renderMovies();
-        }
-        showToast("Movie deleted.", "info");
-      } catch (err) {
-        showToast("Failed to delete movie.", "error");
-      }
+      movies = movies.filter(m => m.id !== id);
+      persistMovies();
+      showToast("Movie deleted.", "info");
     });
 
     // Search & Filters
@@ -1371,33 +1449,12 @@
         const text = await file.text();
         const data = JSON.parse(text);
         if (!Array.isArray(data)) throw new Error("Invalid format");
-        let count = 0;
-        for (const item of data) {
-          if (!item.title) continue;
-          const docData = {
-            title: item.title,
-            platform: item.platform || "Not Set",
-            dateWatched: item.dateWatched || "",
-            year: item.year ? Number(item.year) : null,
-            genre: item.genre || "",
-            language: item.language || "",
-            director: item.director || "",
-            rating: item.rating || "",
-            summary: item.summary || "",
-            rewatch: !!item.rewatch,
-            createdAt: Date.now(),
-          };
-          if (currentUser && db) {
-            await addDoc(getMoviesCollection(), docData);
-          } else {
-            movies.push({ id: `local-${Date.now()}-${count}`, ...docData });
-          }
-          count++;
-        }
-        if (!currentUser || !db) {
-          populateFilterOptions();
-          renderMovies();
-        }
+        const imported = data.filter(item => item && item.title).map(item =>
+          normalizeMovie({ ...item, id: newId(), createdAt: Date.now() })
+        );
+        movies.push(...imported);
+        persistMovies();
+        const count = imported.length;
         showToast(`Imported ${count} movies from backup!`, "success");
       } catch (err) {
         showToast("Invalid JSON backup file.", "error");
@@ -1407,7 +1464,7 @@
     });
 
     // Boot
-    initFirebase();
+    loadMovies();
   </script>
 </body>
 </html>
